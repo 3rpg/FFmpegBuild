@@ -8,6 +8,7 @@
 #   ./build.sh clean    # Remove all build artifacts
 #
 set -eo pipefail  # pipefail so `... | tail -N` doesn't swallow configure/make errors
+setopt NULL_GLOB  # allow clean/package globs to be empty
 
 FFMPEG_VERSION="n8.1.2"
 FFMPEG_REPO="https://github.com/FFmpeg/FFmpeg.git"
@@ -102,7 +103,7 @@ CROSSEOF
     meson setup \
         --cross-file "${WORK_DIR}/cross.txt" \
         --prefix="${INSTALL_DIR}" \
-        --default-library=static \
+        --default-library=shared \
         --buildtype=release \
         -Denable_tools=false \
         -Denable_examples=false \
@@ -143,8 +144,8 @@ build_zimg_one() {
     "${ZIMG_SRC}/configure" \
         --host="${HOST_TRIPLE}" \
         --prefix="${INSTALL_DIR}" \
-        --enable-static \
-        --disable-shared \
+        --disable-static \
+        --enable-shared \
         2>&1 | tail -5
 
     make -j$(sysctl -n hw.ncpu) 2>&1 | tail -3
@@ -158,7 +159,7 @@ build_zimg_one() {
 # ─────────────────────────────────────────────────────────
 
 COMMON_FLAGS=(
-    --enable-static --disable-shared --enable-pic
+    --disable-static --enable-shared --enable-pic
     --enable-optimizations --enable-stripping --disable-debug
     --disable-autodetect --disable-doc --disable-programs
     --disable-devices --disable-outdevs --disable-indevs
@@ -332,6 +333,34 @@ build_one() {
     echo "✓ FFmpeg ${KEY} → ${INSTALL_DIR}"
 }
 
+framework_name_for_dylib() {
+    case "$1" in
+        libavcodec*)    echo "Libavcodec" ;;
+        libavformat*)   echo "Libavformat" ;;
+        libavutil*)     echo "Libavutil" ;;
+        libswresample*) echo "Libswresample" ;;
+        libswscale*)    echo "Libswscale" ;;
+        libavfilter*)   echo "Libavfilter" ;;
+        libdav1d*)      echo "Libdav1d" ;;
+        libzimg*)       echo "Libzimg" ;;
+        *)              return 1 ;;
+    esac
+}
+
+fix_install_names() {
+    local BINARY="$1" FW="$2"
+
+    install_name_tool -id "@rpath/${FW}.framework/${FW}" "${BINARY}"
+
+    local DEP
+    otool -L "${BINARY}" | tail -n +2 | awk '{print $1}' | while read -r DEP; do
+        local BASE="${DEP:t}"
+        local DEP_FW
+        DEP_FW="$(framework_name_for_dylib "${BASE}")" || continue
+        install_name_tool -change "${DEP}" "@rpath/${DEP_FW}.framework/${DEP_FW}" "${BINARY}"
+    done
+}
+
 make_framework() {
     local LIB="$1" FW="$2" PLATFORM="$3"
     shift 3
@@ -374,20 +403,23 @@ make_framework() {
               "${FW_DIR}/Headers/hwcontext_vulkan.h"
     fi
 
-    # Lipo
-    local INPUTS=()
-    for K in "${KEYS[@]}"; do
-        local LIB_PATH
-        if [[ "${LIB}" == "dav1d" ]]; then
-            LIB_PATH="${BUILD_DIR}/dav1d-thin/${K}/lib/libdav1d.a"
-        elif [[ "${LIB}" == "zimg" ]]; then
-            LIB_PATH="${BUILD_DIR}/zimg-thin/${K}/lib/libzimg.a"
-        else
-            LIB_PATH="${BUILD_DIR}/thin/${K}/lib/${LIB}.a"
-        fi
-        INPUTS+=("${LIB_PATH}")
-    done
-    lipo -create "${INPUTS[@]}" -output "${FW_DIR}/${FW}"
+    {
+        # Lipo the dynamic libraries into the framework executable.
+        local INPUTS=()
+        for K in "${KEYS[@]}"; do
+            local LIB_PATH
+            if [[ "${LIB}" == "dav1d" ]]; then
+                LIB_PATH="${BUILD_DIR}/dav1d-thin/${K}/lib/libdav1d.dylib"
+            elif [[ "${LIB}" == "zimg" ]]; then
+                LIB_PATH="${BUILD_DIR}/zimg-thin/${K}/lib/libzimg.dylib"
+            else
+                LIB_PATH="${BUILD_DIR}/thin/${K}/lib/${LIB}.dylib"
+            fi
+            INPUTS+=("${LIB_PATH}")
+        done
+        lipo -create "${INPUTS[@]}" -output "${FW_DIR}/${FW}"
+        fix_install_names "${FW_DIR}/${FW}" "${FW}"
+    } >/dev/null
 
     # Module map
     cat > "${FW_DIR}/Modules/module.modulemap" << EOF
